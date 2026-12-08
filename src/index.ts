@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { defaultMediaDeviceConstraints, REQUEST_STATES } from './constants.js';
-import { mergeConstraints, toError, tracksOf } from './utils.js';
+import { hasEndedTrack, mergeConstraints, toError, tracksOf } from './utils.js';
 import type {
   RequestState,
   TrackEvent,
@@ -36,6 +36,9 @@ const useMediaStream = (props?: UseMediaStreamProps) => {
   // `mergeConstraints` returns a fresh object on every change.
   const acquiredWith = useRef<MediaStreamConstraints | null>(null);
   const inFlight = useRef<{ constraints: MediaStreamConstraints; promise: Promise<MediaStream | null> } | null>(null);
+  // Bumped on every release. An acquisition that resolves under an older generation was abandoned
+  // while the permission prompt was up (stop(), unmount, a constraint reset) and must not land.
+  const generation = useRef(0);
 
   // Memoised for identity, not cost: a fresh array each render makes a consumer's
   // `useEffect(..., [audioInputDevices])` re-run forever.
@@ -101,8 +104,13 @@ const useMediaStream = (props?: UseMediaStreamProps) => {
     ],
   );
 
-  /** Reads the ref, not state, so it is correct in the same tick a stream is acquired. */
+  /**
+   * Releases the held stream and abandons any acquisition still in flight. Reads the ref, not
+   * state, so it is correct in the same tick a stream is acquired.
+   */
   const releaseStream = useCallback(() => {
+    generation.current++;
+    inFlight.current = null;
     if (!streamRef.current) return;
     bindTrackEvents(streamRef.current, 'removeEventListener');
     streamRef.current.getTracks().forEach((track) => track.stop());
@@ -125,9 +133,16 @@ const useMediaStream = (props?: UseMediaStreamProps) => {
       }
 
       setGetStreamRequest(REQUEST_STATES.PENDING);
+      const startedIn = generation.current;
 
       try {
         const userMediaStream: MediaStream = await navigator.mediaDevices.getUserMedia(constraints);
+
+        // Released while we waited: nobody wants this stream any more, and nothing else could stop it.
+        if (startedIn !== generation.current) {
+          userMediaStream.getTracks().forEach((track) => track.stop());
+          return null;
+        }
 
         bindTrackEvents(userMediaStream, 'addEventListener');
         streamRef.current = userMediaStream;
@@ -136,6 +151,8 @@ const useMediaStream = (props?: UseMediaStreamProps) => {
         setGetStreamRequest(REQUEST_STATES.FULFILLED);
         return userMediaStream;
       } catch (e: unknown) {
+        // An abandoned request's failure is not news; it would overwrite the state stop() reset.
+        if (startedIn !== generation.current) return null;
         setGetStreamRequest(REQUEST_STATES.REJECTED);
         setError(toError(e));
         return null;
@@ -172,8 +189,9 @@ const useMediaStream = (props?: UseMediaStreamProps) => {
 
     // An open stream is reused, so getMediaDevices() then start() does not acquire twice — but only
     // if it matches the current constraints, or a stream opened just to read device labels would
-    // silently become the one you keep.
-    if (streamRef.current && acquiredWith.current !== mediaDeviceConstraints) {
+    // silently become the one you keep. Nor if a track has ended (device unplugged, permission
+    // revoked): that stream can never produce data again.
+    if (streamRef.current && (acquiredWith.current !== mediaDeviceConstraints || hasEndedTrack(streamRef.current))) {
       releaseStream();
       setStream(null);
     }
@@ -191,12 +209,13 @@ const useMediaStream = (props?: UseMediaStreamProps) => {
    * Releases the media stream and resets stream-related state.
    *
    * Guards on the stream, not `isStreaming`: `getMediaDevices` acquires one without setting that
-   * flag, so keying off it left those tracks unreleasable.
+   * flag, so keying off it left those tracks unreleasable. Also cancels an acquisition still
+   * waiting on the permission prompt, so the camera does not come on after you asked it not to.
    */
   const stop = useCallback((): void => {
-    if (!streamRef.current) return;
+    if (!streamRef.current && !inFlight.current) return;
 
-    releaseStream(); // owns the ref
+    releaseStream(); // owns the ref, and abandons anything in flight
     setStream(null);
     setIsStreaming(false);
     setGetStreamRequest(REQUEST_STATES.IDLE);

@@ -29,3 +29,6 @@ export const toError = (value: unknown): Error => (value instanceof Error ? valu
 
 export const tracksOf = (mediaStream: MediaStream | null | undefined, kind: TrackKind): MediaStreamTrack[] =>
   !mediaStream ? [] : kind === 'audio' ? mediaStream.getAudioTracks() : mediaStream.getVideoTracks();
+
+export const hasEndedTrack = (mediaStream: MediaStream): boolean =>
+  mediaStream.getTracks().some((track) => track.readyState === 'ended');

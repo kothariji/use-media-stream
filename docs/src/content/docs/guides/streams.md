@@ -47,6 +47,9 @@ function Camera() {
 }
 ```
 
+The same holds while the permission prompt is still up: if the component unmounts, or you call
+`stop()`, before the person answers, the stream is stopped the moment it arrives.
+
 This is the guarantee worth internalising. In v1 there was no cleanup at all, so navigating away
 from a page mid-stream left the camera on until the tab was closed.
 
@@ -66,6 +69,9 @@ without polling:
 const { isStreaming } = useMediaStream();
 // goes false by itself if the camera disappears
 ```
+
+Calling `start()` again acquires a fresh stream — the dead one is released, not reused — so a
+"Reconnect" button is just `start`.
 
 To react beyond that, attach your own listener — see [Track events](../muting/#track-events).
 

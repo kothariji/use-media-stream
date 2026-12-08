@@ -266,6 +266,166 @@ describe('acquisition is owned in one place', () => {
 
 });
 
+describe('acquisitions abandoned while the permission prompt is up', () => {
+  /** A getUserMedia call that stays pending until the test decides, like a prompt nobody has answered. */
+  const deferAcquisition = () => {
+    const tracks = [makeTrack('audio'), makeTrack('video')];
+    allTracks.push(...tracks);
+    let resolve!: () => void;
+    let reject!: (e: unknown) => void;
+    getUserMedia.mockImplementationOnce(
+      () =>
+        new Promise<MediaStream>((res, rej) => {
+          resolve = () => res(makeStream(tracks));
+          reject = rej;
+        }),
+    );
+    return { tracks, resolve: () => resolve(), reject: (e: unknown) => reject(e) };
+  };
+
+  it('stops a stream that arrives after the component unmounted', async () => {
+    const pending = deferAcquisition();
+    const { result, unmount } = mount();
+
+    let started!: Promise<MediaStream | null>;
+    act(() => {
+      started = result.current.start();
+    });
+    unmount();
+    pending.resolve();
+
+    expect(await started).toBeNull();
+    pending.tracks.forEach((t) => expect(t.stop).toHaveBeenCalled());
+  });
+
+  it('keeps the camera off when stop() is called before the stream arrives', async () => {
+    const pending = deferAcquisition();
+    const { result } = mount();
+
+    let started!: Promise<MediaStream | null>;
+    act(() => {
+      started = result.current.start();
+    });
+    act(() => result.current.stop());
+    await act(async () => {
+      pending.resolve();
+      expect(await started).toBeNull();
+    });
+
+    expect(result.current.isStreaming).toBe(false);
+    expect(result.current.stream).toBeNull();
+    expect(result.current.getStreamRequest).toBe('IDLE');
+    pending.tracks.forEach((t) => expect(t.stop).toHaveBeenCalled());
+  });
+
+  it('gives a start() after the stop its own stream, unaffected by the abandoned one', async () => {
+    const pending = deferAcquisition();
+    const { result } = mount();
+
+    let first!: Promise<MediaStream | null>;
+    act(() => {
+      first = result.current.start();
+    });
+    act(() => result.current.stop());
+
+    let second!: Promise<MediaStream | null>;
+    act(() => {
+      second = result.current.start();
+    });
+    await act(async () => {
+      pending.resolve();
+      await first;
+      await second;
+    });
+
+    expect(getUserMedia).toHaveBeenCalledTimes(2);
+    expect(result.current.isStreaming).toBe(true);
+    expect(result.current.getStreamRequest).toBe('FULFILLED');
+    expect(result.current.stream?.getVideoTracks()[0]).toBe(videoTrack);
+    expect(videoTrack.stop).not.toHaveBeenCalled();
+    pending.tracks.forEach((t) => expect(t.stop).toHaveBeenCalled());
+  });
+
+  it('does not report the failure of a request that was abandoned', async () => {
+    const pending = deferAcquisition();
+    const { result } = mount();
+
+    let started!: Promise<MediaStream | null>;
+    act(() => {
+      started = result.current.start();
+    });
+    act(() => result.current.stop());
+    await act(async () => {
+      pending.reject(new DOMException('denied', 'NotAllowedError'));
+      await started;
+    });
+
+    expect(result.current.error).toBeNull();
+    expect(result.current.getStreamRequest).toBe('IDLE');
+  });
+
+  it('cancels the stream getMediaDevices is waiting on', async () => {
+    const pending = deferAcquisition();
+    const { result } = mount();
+
+    let listed!: Promise<MediaDeviceInfo[]>;
+    act(() => {
+      listed = result.current.getMediaDevices();
+    });
+    act(() => result.current.stop());
+    await act(async () => {
+      pending.resolve();
+      expect(await listed).toEqual([]);
+    });
+
+    expect(result.current.stream).toBeNull();
+    pending.tracks.forEach((t) => expect(t.stop).toHaveBeenCalled());
+  });
+});
+
+describe('tracks that end on their own', () => {
+  const endOnItsOwn = (track: FakeTrack) =>
+    act(() => {
+      track.readyState = 'ended';
+      track.emit('ended');
+    });
+
+  it('re-acquires on the next start() instead of reusing the dead stream', async () => {
+    const { result } = mount();
+    await act(async () => {
+      await result.current.start();
+    });
+    endOnItsOwn(videoTrack);
+
+    let restarted: MediaStream | null = null;
+    await act(async () => {
+      restarted = await result.current.start();
+    });
+
+    expect(getUserMedia).toHaveBeenCalledTimes(2);
+    expect(restarted).toBe(result.current.stream);
+    expect(result.current.stream?.getVideoTracks()[0]).not.toBe(videoTrack);
+    expect(result.current.isStreaming).toBe(true);
+    // The half that was still live is released, not leaked.
+    expect(audioTrack.stop).toHaveBeenCalled();
+  });
+
+  it('treats an ended audio track the same way', async () => {
+    const { result } = mount();
+    await act(async () => {
+      await result.current.start();
+    });
+    endOnItsOwn(audioTrack);
+
+    await act(async () => {
+      await result.current.start();
+    });
+
+    expect(getUserMedia).toHaveBeenCalledTimes(2);
+    expect(videoTrack.stop).toHaveBeenCalled();
+  });
+});
+
 describe('failure paths', () => {
   it('reports an unsupported browser instead of throwing', async () => {
     setMediaDevices(undefined);

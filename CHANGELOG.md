@@ -1,3 +1,16 @@
+# [2.0.2](https://github.com/kothariji/use-media-stream/compare/v2.0.1...v2.0.2) (2026-12-08)
+
+Two more ways to leave the camera on, both in the window while the permission prompt is up, and a
+dead stream that `start()` kept handing back.
+
+### Bug Fixes
+
+- **Unmounting while the permission prompt is up no longer leaves the camera on.** The unmount cleanup found no stream yet, so when `getUserMedia` resolved afterwards its tracks were stored and never stopped. A stream that arrives after the hook has let go is now stopped on arrival.
+- **`stop()` cancels an acquisition still in flight.** It returned early when no stream was held yet, so the stream arrived anyway and the hook reported `isStreaming: true` after you asked it to stop. The abandoned request also no longer reports its own failure into `error`, and a `start()` issued after the `stop()` gets a fresh acquisition rather than the cancelled one.
+- **`start()` re-acquires after a track ends on its own.** When a device was unplugged or a permission revoked, the hook set `isStreaming` to `false` but kept the stream, and the next `start()` reused it — returning a stream that could never produce data again and reporting it as streaming. A stream with an ended track is now released and replaced.
+
+All three are covered by regression tests verified to fail against 2.0.1.
+
 # [2.0.1](https://github.com/kothariji/use-media-stream/compare/v2.0.0...v2.0.1) (2026-08-11)
 
 Two bugs with one cause: nothing owned stream acquisition, so `start()` could neither tell a stale
